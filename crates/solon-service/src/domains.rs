@@ -478,9 +478,17 @@ pub async fn serve_tls_proxy(
     sleeper: Arc<crate::sleep::Sleeper>,
     trace: Arc<crate::trace::TraceHub>,
 ) -> io::Result<()> {
-    let config = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_cert_resolver(ca);
+    // Le fournisseur de chiffrement est nommé, pas deviné : `ServerConfig::builder()` panique quand
+    // rustls est compilé avec deux fournisseurs, ce qui arrive dès que le service est construit dans
+    // la même commande que `solon-cli` (son client HTTP active `aws-lc-rs`). Le port 443 se fermait
+    // alors sans une ligne de journal, pendant que l'état annonçait le HTTPS actif.
+    let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(io::Error::other)?
+    .with_no_client_auth()
+    .with_cert_resolver(ca);
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
     loop {
         let (client, _) = listener.accept().await?;
@@ -1371,6 +1379,31 @@ mod tests {
     fn noms_nettoyes() {
         assert_eq!(sanitize("/My_App.v2"), "my-app-v2");
         assert_eq!(sanitize("___"), "");
+    }
+
+    /// Le mandataire HTTPS doit rester à l'écoute : une panique à sa mise en route (fournisseur
+    /// de chiffrement introuvable, par exemple) fermait le port 443 sans une ligne de journal.
+    #[tokio::test]
+    async fn le_mandataire_https_reste_a_l_ecoute() {
+        let dir = std::env::temp_dir().join(format!("solon-tls-test-{}", std::process::id()));
+        let ca = LocalCa::load_or_create_with(&dir, false).unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(serve_tls_proxy(
+            listener,
+            SharedDomains::default(),
+            ca,
+            crate::sleep::Sleeper::new(Default::default()),
+            crate::trace::TraceHub::new(),
+        ));
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(
+            !task.is_finished(),
+            "le mandataire HTTPS s'est arrêté tout seul"
+        );
+        assert!(tokio::net::TcpStream::connect(addr).await.is_ok());
+        task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -347,6 +347,13 @@ fn usage() -> ! {
 }
 
 fn main() {
+    // Une panique dans une tâche de fond ne laissait aucune trace : le service n'a pas de console.
+    // On l'écrit dans le journal, en plus du comportement habituel.
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        tracing::error!("panique : {info}");
+        default_hook(info);
+    }));
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cmd = args.first().map(String::as_str).unwrap_or("");
     let result: Result<(), String> = match cmd {
