@@ -16,7 +16,7 @@ tiny, invisible Linux machine managed entirely by Solon.
 Solon **is not** a front-end for an existing Docker Desktop. It replaces it: Docker engine, Compose, images,
 volumes, networks, terminal, logs, a system-tray icon, and a few things nothing else does on Windows.
 
-> Project status (24 November 2026): **0.2.4**, twenty-three releases in two and a half months, written by one
+> Project status (29 November 2026): **0.2.5**, twenty-four releases in three months, written by one
 > person.
 > It runs my own projects every day, and it has been tested on exactly two machines: a Windows 11 Pro PC and a
 > fresh Windows 11 Home VM. The installer is **not code-signed yet** (SmartScreen warning; SHA-256 published
@@ -29,7 +29,9 @@ volumes, networks, terminal, logs, a system-tray icon, and a few things nothing 
 > see the [release notes](https://github.com/v94lere/solon/releases/tag/v0.2.1). 0.2.2 (17 November 2026)
 > fixes an engine that would not start again after an unclean shutdown. 0.2.3 (23 November 2026) makes the
 > never-sleep list accept project and service names, and the DNS relay answer over TCP. 0.2.4 (24 November
-> 2026) stops Docker commands from hanging when the engine no longer answers.
+> 2026) stops Docker commands from hanging when the engine no longer answers. 0.2.5 (29 November 2026)
+> brings local HTTPS addresses back (broken since 0.2.2), relays UDP published ports, and wakes a
+> sleeping container when another container calls it.
 
 ![Containers list](docs/screenshots/containers.png)
 
@@ -116,7 +118,7 @@ on 3 September; the other two from their documentation (marked *published*).
 
 ### Features compared
 
-Solon as of 0.2.4; the others as documented in September 2026. "Partial" means it exists with a caveat.
+Solon as of 0.2.5; the others as documented in September 2026. "Partial" means it exists with a caveat.
 
 | | Solon | Docker Desktop | Podman Desktop | Rancher Desktop |
 |---|---|---|---|---|
@@ -443,7 +445,6 @@ the engine. Unsynced writes of the last two seconds may be lost, as on any Linux
 
 ## Known limitations (0.1)
 
-- **UDP** published ports are not relayed to `localhost` (TCP only).
 - **One engine per machine**, no multiple profiles.
 - **Not signed** (SmartScreen warning). **No silent update**: Solon tells you when a new version exists
   (Settings → Updates, one request to github.com, can be turned off). *Install update* downloads the
@@ -460,7 +461,6 @@ Solon is young and the list of what is left to do is longer than the list of wha
 next things I want to build, each with an issue you can comment on or take:
 
 - **Update images from the app** ([#3](https://github.com/v94lere/solon/issues/3)): a badge when a newer image exists, one button to pull and recreate.
-- **Relay UDP published ports** ([#5](https://github.com/v94lere/solon/issues/5)), the last gap against `docker run -p`.
 - **Hot reload from Windows** ([#7](https://github.com/v94lere/solon/issues/7)): tell the container when a Windows file changes, so Vite, nodemon and Odoo's reloader notice.
 - **Windows 10**, tested rather than assumed.
 - **A signed installer**: the certificate sponsor asked for community traction first, so this one depends

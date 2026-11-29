@@ -1,6 +1,6 @@
 # Solon — guide fonctionnel
 
-*Version 0.2.4, 24 novembre 2026. Ce guide décrit ce que fait
+*Version 0.2.5, 29 novembre 2026. Ce guide décrit ce que fait
 l'application, écran par écran, du point de vue de la personne qui l'utilise. Les choix techniques sont dans `ARCHITECTURE.md`, les mesures dans
 `docs/measurements.md`.*
 
@@ -347,7 +347,7 @@ Cinq commandes de plus depuis la 0.2.0, conservées en 0.2.1 :
 
 ## 15. Limites connues
 
-- Ports UDP publiés non relayés vers `localhost` ; un seul moteur par PC ; sur Windows Famille, pas de repli 9P
+- Un seul moteur par PC ; sur Windows Famille, pas de repli 9P
   pour le partage de fichiers (le partage par défaut fonctionne).
 - Installateur non signé (SmartScreen) ; signature via la SignPath Foundation demandée.
 - Pas de Kubernetes, pas de machines Linux séparées, pas d'images ARM.
