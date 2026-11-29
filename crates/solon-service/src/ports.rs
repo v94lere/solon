@@ -1,16 +1,29 @@
 //! Relais des ports publiés : pour chaque liaison annoncée par l'agent, un écouteur TCP sur l'hôte
 //! (`localhost:8080` ou `0.0.0.0:8080`) dont chaque connexion est relayée par HvSocket vers le
 //! conteneur. Aucune dépendance au réseau virtuel ni au pare-feu pour les liaisons locales.
+//!
+//! En UDP il n'y a pas de connexion : chaque client distant (adresse et port d'origine) reçoit une
+//! « session », c'est-à-dire une connexion HvSocket à lui, sur laquelle ses datagrammes voyagent
+//! précédés de leur longueur. Une session sans trafic pendant [`UDP_IDLE`] est fermée.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
 use solon_core::protocol::{PORT_PORTS, PortBinding, PortRelayAck, PortRelayHeader};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::task::JoinHandle;
 use windows::core::GUID;
+
+/// Durée sans trafic après laquelle une session UDP est fermée. Assez long pour une connexion
+/// QUIC au repos (30 s par défaut) et pour un jeu ou un VPN qui envoie un battement par minute.
+const UDP_IDLE: Duration = Duration::from_secs(90);
+/// Clients distants servis en même temps sur un même port UDP. Au-delà, les nouveaux sont
+/// ignorés : une rafale d'adresses usurpées ne doit pas ouvrir des milliers de connexions.
+const UDP_MAX_SESSIONS: usize = 1024;
+/// Datagrammes en attente par session ; au-delà ils sont perdus, comme sur un réseau saturé.
+const UDP_QUEUE: usize = 256;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct Key {
@@ -37,7 +50,7 @@ impl PortRelays {
     pub fn apply(&mut self, bindings: &[PortBinding], vm: GUID) {
         let wanted: HashMap<Key, &PortBinding> = bindings
             .iter()
-            .filter(|b| b.protocol == "tcp")
+            .filter(|b| b.protocol == "tcp" || b.protocol == "udp")
             .map(|b| {
                 (
                     Key {
@@ -62,7 +75,7 @@ impl PortRelays {
         for k in stale {
             if let Some((_, task)) = self.active.remove(&k) {
                 task.abort();
-                tracing::info!(port = k.host_port, ip = %k.host_ip, "relais de port fermé");
+                tracing::info!(port = k.host_port, ip = %k.host_ip, protocol = %k.protocol, "relais de port fermé");
             }
         }
         for (k, b) in wanted {
@@ -70,12 +83,12 @@ impl PortRelays {
                 continue;
             }
             let binding = b.clone();
-            let task = tokio::spawn(listen(binding.clone(), vm, self.sleeper.clone()));
+            let task = if binding.protocol == "udp" {
+                tokio::spawn(listen_udp(binding.clone(), vm, self.sleeper.clone()))
+            } else {
+                tokio::spawn(listen(binding.clone(), vm, self.sleeper.clone()))
+            };
             self.active.insert(k, (binding, task));
-        }
-        let udp = bindings.iter().filter(|b| b.protocol == "udp").count();
-        if udp > 0 {
-            tracing::warn!(udp, "liaisons UDP ignorées (hors périmètre du MVP)");
         }
     }
 
@@ -151,8 +164,8 @@ async fn listen(binding: PortBinding, vm: GUID, sleeper: std::sync::Arc<crate::s
     }
 }
 
-async fn relay_connection(mut client: TcpStream, b: &PortBinding, vm: GUID) -> std::io::Result<()> {
-    let _ = client.set_nodelay(true);
+/// Ouvre une connexion vers l'agent pour cette liaison et attend son accusé.
+async fn open_guest(b: &PortBinding, vm: GUID) -> std::io::Result<TcpStream> {
     let std_stream = tokio::task::spawn_blocking(move || {
         solon_hvsock::connect_with_retry(&vm, PORT_PORTS, Duration::from_secs(5))
     })
@@ -179,7 +192,147 @@ async fn relay_connection(mut client: TcpStream, b: &PortBinding, vm: GUID) -> s
         ));
     }
     // Le BufReader n'a rien lu au-delà de l'accusé : l'agent attend nos octets avant d'en envoyer.
-    let mut guest = reader.into_inner();
+    Ok(reader.into_inner())
+}
+
+async fn relay_connection(mut client: TcpStream, b: &PortBinding, vm: GUID) -> std::io::Result<()> {
+    let _ = client.set_nodelay(true);
+    let mut guest = open_guest(b, vm).await?;
     tokio::io::copy_bidirectional(&mut client, &mut guest).await?;
     Ok(())
+}
+
+type UdpSessions =
+    std::sync::Arc<std::sync::Mutex<HashMap<SocketAddr, tokio::sync::mpsc::Sender<Vec<u8>>>>>;
+
+/// Écoute un port UDP publié et répartit les datagrammes par client distant.
+async fn listen_udp(
+    binding: PortBinding,
+    vm: GUID,
+    sleeper: std::sync::Arc<crate::sleep::Sleeper>,
+) {
+    let Some(addr) = listen_addr(&binding) else {
+        tracing::warn!(?binding, "adresse d'écoute invalide");
+        return;
+    };
+    let mut socket = None;
+    for attempt in 0..15u32 {
+        match UdpSocket::bind(addr).await {
+            Ok(s) => {
+                socket = Some(s);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && attempt < 14 => {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            Err(e) => {
+                tracing::warn!(%addr, "port UDP publié indisponible sur l'hôte : {e}");
+                return;
+            }
+        }
+    }
+    let Some(socket) = socket else {
+        return;
+    };
+    let socket = std::sync::Arc::new(socket);
+    tracing::info!(%addr, target = %format!("{}:{}", binding.container_ip, binding.container_port), "relais de port UDP ouvert");
+    let sessions: UdpSessions = Default::default();
+    let mut buf = vec![0u8; 65_535];
+    loop {
+        let (n, peer) = match socket.recv_from(&mut buf).await {
+            Ok(x) => x,
+            // Sous Windows, un « port injoignable » reçu pour un envoi précédent remonte ici
+            // (WSAECONNRESET) : ce n'est pas une panne du socket.
+            Err(_) => continue,
+        };
+        let datagram = buf[..n].to_vec();
+        let existing = sessions.lock().unwrap().get(&peer).cloned();
+        let tx = match existing {
+            Some(tx) => tx,
+            None => {
+                if sessions.lock().unwrap().len() >= UDP_MAX_SESSIONS {
+                    continue;
+                }
+                let (tx, rx) = tokio::sync::mpsc::channel(UDP_QUEUE);
+                sessions.lock().unwrap().insert(peer, tx.clone());
+                let (b, socket, sessions, sleeper) = (
+                    binding.clone(),
+                    socket.clone(),
+                    sessions.clone(),
+                    sleeper.clone(),
+                );
+                tokio::spawn(async move {
+                    // Réveille le conteneur s'il dort ; la garde le tient éveillé le temps de la session.
+                    let _guard = sleeper.on_connection_name(&b.container_name).await;
+                    if let Err(e) = udp_session(&b, vm, &socket, peer, rx).await {
+                        tracing::debug!(%peer, "session UDP terminée : {e}");
+                    }
+                    sessions.lock().unwrap().remove(&peer);
+                });
+                tx
+            }
+        };
+        // File pleine : le datagramme est perdu, ce qu'UDP autorise.
+        let _ = tx.try_send(datagram);
+    }
+}
+
+/// Une session UDP : les datagrammes du client `peer` vont à l'agent, ceux du conteneur reviennent
+/// au client par le socket d'écoute (même port source que celui qu'il a visé).
+async fn udp_session(
+    b: &PortBinding,
+    vm: GUID,
+    socket: &std::sync::Arc<UdpSocket>,
+    peer: SocketAddr,
+    mut rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
+) -> std::io::Result<()> {
+    let guest = open_guest(b, vm).await?;
+    let (mut from_guest, mut to_guest) = guest.into_split();
+    let last = std::sync::Arc::new(std::sync::Mutex::new(std::time::Instant::now()));
+    // Conteneur → client, dans sa propre tâche : la lecture d'une trame (longueur puis contenu) ne
+    // doit pas être interrompue à mi-chemin par l'arrivée d'un datagramme dans l'autre sens.
+    let replies = {
+        let socket = socket.clone();
+        let last = last.clone();
+        tokio::spawn(async move {
+            let mut len = [0u8; 2];
+            let mut reply = vec![0u8; 65_535];
+            loop {
+                if from_guest.read_exact(&mut len).await.is_err() {
+                    return;
+                }
+                let n = u16::from_be_bytes(len) as usize;
+                if from_guest.read_exact(&mut reply[..n]).await.is_err() {
+                    return;
+                }
+                let _ = socket.send_to(&reply[..n], peer).await;
+                *last.lock().unwrap() = std::time::Instant::now();
+            }
+        })
+    };
+    let result = async {
+        loop {
+            match tokio::time::timeout(Duration::from_secs(5), rx.recv()).await {
+                Ok(Some(datagram)) => {
+                    let Ok(n) = u16::try_from(datagram.len()) else {
+                        continue;
+                    };
+                    let mut frame = Vec::with_capacity(datagram.len() + 2);
+                    frame.extend_from_slice(&n.to_be_bytes());
+                    frame.extend_from_slice(&datagram);
+                    to_guest.write_all(&frame).await?;
+                    *last.lock().unwrap() = std::time::Instant::now();
+                }
+                Ok(None) => return Ok(()),
+                Err(_) => {
+                    if replies.is_finished() || last.lock().unwrap().elapsed() >= UDP_IDLE {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
+    .await;
+    replies.abort();
+    result
 }

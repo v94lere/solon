@@ -6,7 +6,7 @@
 //! |---|---|---|
 //! | [`PORT_CONTROL`] | hôte → invité | requêtes/réponses JSON, une par ligne (`\n`), corrélées par `id` |
 //! | [`PORT_DOCKER`] | hôte → invité | octets bruts relayés vers `/run/docker.sock` |
-//! | [`PORT_PORTS`] | hôte → invité | relais d'un port publié : une ligne [`PortRelayHeader`], une ligne [`PortRelayAck`], puis octets bruts |
+//! | [`PORT_PORTS`] | hôte → invité | relais d'un port publié : une ligne [`PortRelayHeader`], une ligne [`PortRelayAck`], puis octets bruts (TCP) ou datagrammes précédés de leur longueur sur deux octets (UDP, une connexion par client distant) |
 //! | [`PORT_EVENTS`] | hôte → invité | l'hôte se connecte, l'invité pousse des [`AgentEvent`] JSON, un par ligne |
 //! | [`PORT_TRACE`] | hôte → invité | idem, mais des [`TraceEvent`] : flux séparé car bien plus bavard |
 //!
@@ -462,7 +462,7 @@ pub enum LogLevel {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, Default)]
 pub struct PortBinding {
     pub container_id: String,
-    /// `tcp` ou `udp` (UDP hors périmètre du MVP : relayé plus tard).
+    /// `tcp` ou `udp`.
     pub protocol: String,
     /// Adresse d'écoute demandée côté hôte (`0.0.0.0`, `127.0.0.1`, `::`…).
     pub host_ip: String,
