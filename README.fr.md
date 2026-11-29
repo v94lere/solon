@@ -1,6 +1,15 @@
-# Solon
+# <img src="apps/desktop/src/assets/logo.png" alt="Logo de Solon" width="60"> Solon
 
-*English version: [README.md](README.md).*
+**Docker sur Windows sans Docker Desktop ni WSL.**
+
+**4× moins de mémoire** que Docker Desktop · **moteur prêt en ~3 s** · **pas de WSL**, sa propre petite machine Hyper-V
+
+<p>
+  <a href="https://github.com/v94lere/solon/releases/latest"><img src="https://img.shields.io/badge/T%C3%A9l%C3%A9charger%20pour%20Windows-derni%C3%A8re%20version-f860c0?style=for-the-badge&logo=windows&logoColor=white" alt="Télécharger pour Windows"></a>
+</p>
+
+*Windows 10 22H2 ou Windows 11, toutes éditions (Famille comprise) · Apache 2.0 · aucune télémétrie ·
+[English version](README.md)*
 
 [![CI](https://github.com/v94lere/solon/actions/workflows/ci.yml/badge.svg)](https://github.com/v94lere/solon/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/v94lere/solon?label=release&color=f860c0)](https://github.com/v94lere/solon/releases/latest) [![Downloads](https://img.shields.io/github/downloads/v94lere/solon/total?color=e01818)](https://github.com/v94lere/solon/releases) [![License](https://img.shields.io/badge/license-Apache%202.0-blue)](LICENSE) [![Website](https://img.shields.io/badge/website-v94lere.github.io%2Fsolon-1a0d14)](https://v94lere.github.io/solon/)
 
@@ -22,7 +31,7 @@ moteur Docker, Compose, images, volumes, réseaux, terminal, journaux, et une ic
 > signé** (avertissement SmartScreen ; empreinte SHA-256 publiée avec chaque version). Il reste sûrement des
 > aspérités sur du matériel que je n'ai pas :
 > [dites-moi ce qui casse chez vous](https://github.com/v94lere/solon/issues/1). Les idées et les
-> contributions sont tout aussi bienvenues.
+> contributions sont tout aussi bienvenues. Ce qui a changé à chaque version : [CHANGELOG.md](CHANGELOG.md).
 
 ![Liste des conteneurs](docs/screenshots/containers.png)
 
@@ -489,7 +498,7 @@ Coupure de courant ou arrêt brutal : au démarrage suivant, Solon vérifie et r
 (`fsck`), puis redémarre le moteur. Les écritures non synchronisées des deux dernières secondes peuvent être
 perdues, comme sur toute machine Linux.
 
-## Limites connues (version 0.1)
+## Limites connues
 
 - **Un seul moteur par machine**, pas de profils multiples.
 - **Installeur non signé** (avertissement SmartScreen). **Pas de mise à jour silencieuse** : Solon signale
@@ -518,6 +527,9 @@ prochains chantiers, chacun avec une issue où commenter ou se lancer :
 Pour commencer, les issues marquées [good first issue](https://github.com/v94lere/solon/labels/good%20first%20issue)
 et [help wanted](https://github.com/v94lere/solon/labels/help%20wanted). `CONTRIBUTING.md` compile le tout en
 une commande, et la documentation, les traductions et les reproductions de bogues comptent autant que le code.
+
+**Si Solon vous est utile, une ⭐ sur ce dépôt aide plus qu'on ne le croit** : le certificat qui fera
+disparaître l'avertissement SmartScreen dépend de la preuve que le projet a des utilisateurs.
 
 ## Documentation
 

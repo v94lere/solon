@@ -1,6 +1,15 @@
-# <img src="apps/desktop/src/assets/logo.png" alt="Containers list" width="60"> Solon
+# <img src="apps/desktop/src/assets/logo.png" alt="Solon logo" width="60"> Solon
 
-*Version française : [README.fr.md](README.fr.md).*
+**Docker on Windows without Docker Desktop or WSL.**
+
+**4× less memory** than Docker Desktop · **engine ready in ~3 s** · **no WSL**, its own tiny Hyper-V machine
+
+<p>
+  <a href="https://github.com/v94lere/solon/releases/latest"><img src="https://img.shields.io/badge/Download%20for%20Windows-latest%20installer-f860c0?style=for-the-badge&logo=windows&logoColor=white" alt="Download for Windows"></a>
+</p>
+
+*Windows 10 22H2 or Windows 11, any edition (Home included) · Apache 2.0 · no telemetry ·
+[Version française](README.fr.md)*
 
 [![CI](https://github.com/v94lere/solon/actions/workflows/ci.yml/badge.svg)](https://github.com/v94lere/solon/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/v94lere/solon?label=release&color=f860c0)](https://github.com/v94lere/solon/releases/latest) [![Downloads](https://img.shields.io/github/downloads/v94lere/solon/total?color=e01818)](https://github.com/v94lere/solon/releases) [![License](https://img.shields.io/badge/license-Apache%202.0-blue)](LICENSE) [![Website](https://img.shields.io/badge/website-v94lere.github.io%2Fsolon-1a0d14)](https://v94lere.github.io/solon/)
 
@@ -22,16 +31,7 @@ volumes, networks, terminal, logs, a system-tray icon, and a few things nothing 
 > fresh Windows 11 Home VM. The installer is **not code-signed yet** (SmartScreen warning; SHA-256 published
 > with every release). Expect rough edges on hardware I do not have — and please
 > [tell me where it breaks](https://github.com/v94lere/solon/issues/1). That issue is the most useful place to
-> start; ideas and pull requests are just as welcome.
->
-> 0.2.0 (31 October 2026) had removed the window and kept only the tray icon and the `solon` command; 0.2.1
-> (1 November 2026) brings the window and every screen back as they were in 0.1.18. What 0.2.0 added stays,
-> see the [release notes](https://github.com/v94lere/solon/releases/tag/v0.2.1). 0.2.2 (17 November 2026)
-> fixes an engine that would not start again after an unclean shutdown. 0.2.3 (23 November 2026) makes the
-> never-sleep list accept project and service names, and the DNS relay answer over TCP. 0.2.4 (24 November
-> 2026) stops Docker commands from hanging when the engine no longer answers. 0.2.5 (29 November 2026)
-> brings local HTTPS addresses back (broken since 0.2.2), relays UDP published ports, and wakes a
-> sleeping container when another container calls it.
+> start; ideas and pull requests are just as welcome. What changed in each version: [CHANGELOG.md](CHANGELOG.md).
 
 ![Containers list](docs/screenshots/containers.png)
 
@@ -443,7 +443,7 @@ from the error screen.
 Power loss or hard shutdown: at the next start Solon checks and repairs the data disk (`fsck`), then restarts
 the engine. Unsynced writes of the last two seconds may be lost, as on any Linux machine.
 
-## Known limitations (0.1)
+## Known limitations
 
 - **One engine per machine**, no multiple profiles.
 - **Not signed** (SmartScreen warning). **No silent update**: Solon tells you when a new version exists
@@ -469,6 +469,9 @@ next things I want to build, each with an issue you can comment on or take:
 Good places to start are the issues labelled [good first issue](https://github.com/v94lere/solon/labels/good%20first%20issue)
 and [help wanted](https://github.com/v94lere/solon/labels/help%20wanted). `CONTRIBUTING.md` builds the whole
 thing in one command, and documentation, translations and bug reproductions count as much as code.
+
+**If Solon is useful to you, a ⭐ on this repository helps more than you might think**: the certificate that
+will remove the SmartScreen warning depends on the project showing it has users.
 
 ## Documentation
 
