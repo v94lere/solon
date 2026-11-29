@@ -100,8 +100,27 @@ pub async fn status(args: &Args) {
         if snap.state.is_none() || snap.state == Some(EngineState::Stopped) {
             out!(
                 "  {}",
-                tr("Start it with: solon start", "Démarrer : solon start")
+                tr(
+                    "The engine is not running: no container is up. Start it with: solon start",
+                    "Le moteur n'est pas lancé : aucun conteneur ne tourne. Démarrer : solon start"
+                )
             );
+            // Après un redémarrage de Windows, le service tourne mais le moteur reste arrêté si
+            // le démarrage automatique est coupé (son réglage d'origine) : on le dit (ticket 13).
+            let autostart = call(ServiceCommand::GetSettings)
+                .await
+                .ok()
+                .and_then(|v| from_value::<Settings>(v).ok())
+                .map(|s| s.autostart);
+            if autostart == Some(false) {
+                out!(
+                    "  {}",
+                    tr(
+                        "Autostart is off, so the engine does not come back after Windows restarts. Turn it on with: solon settings autostart=on",
+                        "Le démarrage automatique est désactivé : le moteur ne revient pas après un redémarrage de Windows. L'activer : solon settings autostart=on"
+                    )
+                );
+            }
         }
         return;
     }
@@ -115,12 +134,32 @@ pub async fn status(args: &Args) {
     let domains = match (snap.local_domains, snap.local_domains_tls) {
         (true, true) => tr("http and https", "http et https"),
         (true, false) => tr("http only", "http seulement"),
+        (false, true) => tr("https only", "https seulement"),
         _ => tr("off", "désactivés"),
     };
     out!(
         "  {} *.solon.local : {domains}",
         tr("local domains", "domaines locaux")
     );
+    // Un conteneur qui publie le port 80 ou 443 passe avant les domaines locaux : on dit lequel.
+    for (port, on) in [(80u16, snap.local_domains), (443, snap.local_domains_tls)] {
+        if on {
+            continue;
+        }
+        let holder = snap.published_ports.iter().find(|b| {
+            b.protocol == "tcp"
+                && b.host_port == port
+                && matches!(b.host_ip.as_str(), "" | "0.0.0.0" | "127.0.0.1")
+        });
+        if let Some(b) = holder {
+            out!(
+                "    {} {port} {} {}",
+                tr("port", "port"),
+                tr("is published by container", "est publié par le conteneur"),
+                b.container_name
+            );
+        }
+    }
     let list = match containers().await {
         Ok(l) => l,
         Err(e) => {

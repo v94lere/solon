@@ -68,6 +68,28 @@ struct Inner {
     /// Faits observés par les sondes eBPF. Survit aux redémarrages du moteur : l'historique
     /// affiché n'a pas à repartir de zéro parce que la machine a redémarré.
     trace: Arc<crate::trace::TraceHub>,
+    /// Mandataires des domaines locaux (ports 80 et 443 de l'hôte), arrêtés et relancés selon ce
+    /// que publient les conteneurs.
+    proxies: Mutex<DomainProxies>,
+}
+
+/// Les deux mandataires des domaines locaux. Un conteneur qui publie le port 80 ou 443 passe
+/// avant eux : la règle est « le conteneur gagne toujours », quel que soit l'ordre de démarrage.
+/// Avant, c'était le premier arrivé qui gardait le port (ticket 13).
+#[derive(Default)]
+struct DomainProxies {
+    http: Option<JoinHandle<()>>,
+    https: Option<JoinHandle<()>>,
+    ca: Option<Arc<crate::domains::LocalCa>>,
+}
+
+/// Vrai si un conteneur publie ce port TCP là où un mandataire des domaines locaux écoute.
+fn container_publishes(bindings: &[solon_core::protocol::PortBinding], port: u16) -> bool {
+    bindings.iter().any(|b| {
+        b.protocol == "tcp"
+            && b.host_port == port
+            && matches!(b.host_ip.as_str(), "" | "0.0.0.0" | "127.0.0.1")
+    })
 }
 
 #[derive(Clone)]
@@ -98,6 +120,7 @@ impl Engine {
                 sleeper,
                 endpoints: Mutex::new(Vec::new()),
                 trace,
+                proxies: Default::default(),
             }),
         }
     }
@@ -173,6 +196,135 @@ impl Engine {
         }
     }
 
+    /// Lance le mandataire HTTP des domaines locaux s'il ne tourne pas et que le port 80 est libre.
+    async fn start_http_proxy(&self) {
+        let mut p = self.inner.proxies.lock().await;
+        if p.http.is_some() {
+            return;
+        }
+        match crate::domains::bind_proxy().await {
+            Ok(listener) => {
+                let domains = self.inner.domains.clone();
+                let sleeper = self.inner.sleeper.clone();
+                let trace = self.inner.trace.clone();
+                p.http = Some(tokio::spawn(async move {
+                    if let Err(e) =
+                        crate::domains::serve_proxy(listener, domains, sleeper, trace).await
+                    {
+                        tracing::warn!("mandataire des domaines locaux arrêté : {e}");
+                    }
+                }));
+                self.set(|s| s.local_domains = true);
+            }
+            Err(e) => {
+                tracing::warn!("domaines locaux indisponibles (port 80 occupé ?) : {e}");
+                self.set(|s| s.local_domains = false);
+            }
+        }
+    }
+
+    /// Lance le mandataire HTTPS : autorité locale (créée et installée une fois) + port 443.
+    async fn start_https_proxy(&self) {
+        let mut p = self.inner.proxies.lock().await;
+        if p.https.is_some() {
+            return;
+        }
+        let ca = match p.ca.clone() {
+            Some(ca) => ca,
+            None => {
+                let ca_dir = self.inner.cfg.paths.root.join("ca");
+                match tokio::task::spawn_blocking(move || {
+                    crate::domains::LocalCa::load_or_create(&ca_dir)
+                })
+                .await
+                .unwrap_or_else(|e| Err(std::io::Error::other(e)))
+                {
+                    Ok(ca) => {
+                        p.ca = Some(ca.clone());
+                        ca
+                    }
+                    Err(e) => {
+                        tracing::warn!("autorité de certification locale indisponible : {e}");
+                        return;
+                    }
+                }
+            }
+        };
+        match crate::domains::bind_tls_proxy().await {
+            Ok(listener) => {
+                let domains = self.inner.domains.clone();
+                let sleeper = self.inner.sleeper.clone();
+                let trace = self.inner.trace.clone();
+                p.https = Some(tokio::spawn(async move {
+                    if let Err(e) =
+                        crate::domains::serve_tls_proxy(listener, domains, ca, sleeper, trace).await
+                    {
+                        tracing::warn!("mandataire HTTPS arrêté : {e}");
+                    }
+                }));
+                self.set(|s| s.local_domains_tls = true);
+            }
+            Err(e) => {
+                tracing::warn!("HTTPS local indisponible (port 443 occupé ?) : {e}");
+                self.set(|s| s.local_domains_tls = false);
+            }
+        }
+    }
+
+    /// Arrête les mandataires dont `http` / `https` est vrai, et attend que leur port soit rendu.
+    async fn stop_domain_proxies(&self, http: bool, https: bool) {
+        let (h, t) = {
+            let mut p = self.inner.proxies.lock().await;
+            (
+                if http { p.http.take() } else { None },
+                if https { p.https.take() } else { None },
+            )
+        };
+        for task in [h, t].into_iter().flatten() {
+            task.abort();
+            let _ = task.await;
+        }
+        self.set(|s| {
+            if http {
+                s.local_domains = false;
+            }
+            if https {
+                s.local_domains_tls = false;
+            }
+        });
+    }
+
+    /// Le conteneur gagne toujours : cède le port 80 ou 443 à un conteneur qui le publie, et le
+    /// reprend quand plus aucun ne le publie. À appeler avant d'ouvrir les relais de ports.
+    async fn sync_domain_proxies(&self, bindings: &[solon_core::protocol::PortBinding]) {
+        let (http_on, https_on) = {
+            let p = self.inner.proxies.lock().await;
+            (p.http.is_some(), p.https.is_some())
+        };
+        let want_80 = container_publishes(bindings, 80);
+        let want_443 = container_publishes(bindings, 443);
+        if (want_80 && http_on) || (want_443 && https_on) {
+            if want_80 && http_on {
+                tracing::info!(
+                    "un conteneur publie le port 80 : les domaines locaux le lui cèdent"
+                );
+            }
+            if want_443 && https_on {
+                tracing::info!(
+                    "un conteneur publie le port 443 : les domaines locaux le lui cèdent"
+                );
+            }
+            self.stop_domain_proxies(want_80 && http_on, want_443 && https_on)
+                .await;
+        }
+        if !want_80 && !http_on {
+            self.start_http_proxy().await;
+        }
+        if !want_443 && !https_on {
+            self.start_https_proxy().await;
+        }
+    }
+
     fn step(&self, step: ProvisionStep) {
         self.set(|s| {
             s.state = Some(EngineState::Starting);
@@ -233,6 +385,7 @@ impl Engine {
             }
             Err(e) => {
                 tracing::error!("provisionnement : {e}");
+                self.stop_domain_proxies(true, true).await;
                 // Nettoyage de ce qui a pu être créé.
                 let _ = HcsVm::terminate_orphans(None);
                 let _ = network::delete_network();
@@ -543,55 +696,15 @@ impl Engine {
                 }
             }));
         }
-        // Domaines locaux : mandataire HTTP sur 127.0.0.1:80 (si le port est libre).
-        match crate::domains::bind_proxy().await {
-            Ok(listener) => {
-                self.set(|s| s.local_domains = true);
-                let domains = self.inner.domains.clone();
-                let sleeper = self.inner.sleeper.clone();
-                let trace = self.inner.trace.clone();
-                tasks.push(tokio::spawn(async move {
-                    if let Err(e) =
-                        crate::domains::serve_proxy(listener, domains, sleeper, trace).await
-                    {
-                        tracing::warn!("mandataire des domaines locaux arrêté : {e}");
-                    }
-                }));
-            }
-            Err(e) => {
-                tracing::warn!("domaines locaux indisponibles (port 80 occupé ?) : {e}");
-                self.set(|s| s.local_domains = false);
-            }
-        }
-        // HTTPS : autorité locale (créée et installée une fois) + mandataire sur 443.
-        let ca_dir = self.inner.cfg.paths.root.join("ca");
-        match tokio::task::spawn_blocking(move || crate::domains::LocalCa::load_or_create(&ca_dir))
-            .await
-            .unwrap_or_else(|e| Err(std::io::Error::other(e)))
-        {
-            Ok(ca) => match crate::domains::bind_tls_proxy().await {
-                Ok(listener) => {
-                    self.set(|s| s.local_domains_tls = true);
-                    let domains = self.inner.domains.clone();
-                    let sleeper = self.inner.sleeper.clone();
-                    let trace = self.inner.trace.clone();
-                    tasks.push(tokio::spawn(async move {
-                        if let Err(e) =
-                            crate::domains::serve_tls_proxy(listener, domains, ca, sleeper, trace)
-                                .await
-                        {
-                            tracing::warn!("mandataire HTTPS arrêté : {e}");
-                        }
-                    }));
-                }
-                Err(e) => tracing::warn!("HTTPS local indisponible (port 443 occupé ?) : {e}"),
-            },
-            Err(e) => tracing::warn!("autorité de certification locale indisponible : {e}"),
-        }
+        // Domaines locaux : mandataires sur 127.0.0.1:80 et 443, si les ports sont libres. Ils les
+        // céderont à un conteneur qui les publie (voir `sync_domain_proxies`).
+        self.start_http_proxy().await;
+        self.start_https_proxy().await;
         tasks.push(self.spawn_event_loop(events, guid));
         tasks.push(crate::trace::spawn_collector(
             self.inner.trace.clone(),
             guid,
+            self.inner.sleeper.clone(),
         ));
         tasks.push(self.spawn_exit_watcher(vm.clone()));
         // Le mandataire de l'API Docker (`\\.\pipe\solon`) n'est pas ici : il vit avec le service
@@ -647,6 +760,7 @@ impl Engine {
             loop {
                 match events.next().await {
                     Ok(Some(AgentEvent::PortsChanged { bindings })) => {
+                        engine.sync_domain_proxies(&bindings).await;
                         if let Some(r) = engine.inner.running.lock().await.as_mut() {
                             r.ports.apply(&bindings, guid);
                         }
@@ -755,6 +869,7 @@ impl Engine {
             return Ok(());
         };
         self.set(|s| s.state = Some(EngineState::Stopping));
+        self.stop_domain_proxies(true, true).await;
         running.ports.clear();
         for t in running.tasks.drain(..) {
             t.abort();
@@ -1210,5 +1325,32 @@ fn sleep_settings(s: &Settings) -> crate::sleep::SleepSettings {
         enabled: s.sleep_enabled,
         idle: std::time::Duration::from_secs(u64::from(s.sleep_idle_minutes.max(1)) * 60),
         never: s.sleep_never.iter().cloned().collect(),
+    }
+}
+
+#[cfg(test)]
+mod proxy_rule_tests {
+    use super::container_publishes;
+    use solon_core::protocol::PortBinding;
+
+    fn b(ip: &str, port: u16, proto: &str) -> PortBinding {
+        PortBinding {
+            host_ip: ip.into(),
+            host_port: port,
+            protocol: proto.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn le_conteneur_gagne_les_ports_80_et_443() {
+        assert!(container_publishes(&[b("0.0.0.0", 80, "tcp")], 80));
+        assert!(container_publishes(&[b("127.0.0.1", 443, "tcp")], 443));
+        assert!(container_publishes(&[b("", 80, "tcp")], 80));
+        // Un autre port, de l'UDP, ou une autre adresse de l'hôte ne gênent pas le mandataire.
+        assert!(!container_publishes(&[b("0.0.0.0", 8080, "tcp")], 80));
+        assert!(!container_publishes(&[b("0.0.0.0", 443, "udp")], 443));
+        assert!(!container_publishes(&[b("192.168.1.10", 80, "tcp")], 80));
+        assert!(!container_publishes(&[], 80));
     }
 }

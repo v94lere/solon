@@ -3,6 +3,12 @@
 //! pause` : processus gelés, mémoire conservée, zéro processeur). La première connexion suivante le
 //! réveille (`docker unpause`, quelques dizaines de millisecondes) avant d'être relayée.
 //!
+//! Les appels entre conteneurs comptent aussi. Ils ne passent pas par Solon, mais la radiographie
+//! les voit : une connexion d'un conteneur vers un conteneur endormi le réveille, et tant qu'une
+//! telle connexion est ouverte (le groupe de connexions d'une application vers sa base, par
+//! exemple) la cible ne s'endort pas. Sans cela, réveiller un serveur web ne suffisait pas : les
+//! services qu'il appelle restaient gelés derrière lui (ticket 13).
+//!
 //! Garde-fous : seuls les conteneurs ayant déjà reçu une connexion via Solon sont concernés (jamais
 //! une base de données ou un travailleur de fond qui ne parle qu'en interne) ; jamais tant qu'une
 //! connexion relayée est ouverte ; jamais ceux de la liste « toujours éveillé » ; jamais ceux que
@@ -62,6 +68,8 @@ struct State {
     activity: HashMap<String, Activity>,
     /// Conteneurs mis en pause par Solon (identifiants).
     sleeping: HashSet<String>,
+    /// Connexions ouvertes par d'autres conteneurs vers chaque conteneur, d'après la radiographie.
+    internal: HashMap<String, usize>,
 }
 
 pub struct Sleeper {
@@ -140,6 +148,7 @@ impl Sleeper {
         }
         let alive: HashSet<String> = endpoints.iter().map(|e| e.id.clone()).collect();
         st.activity.retain(|id, _| alive.contains(id));
+        st.internal.retain(|id, _| alive.contains(id));
         let before = st.sleeping.len();
         st.sleeping.retain(|id| alive.contains(id));
         if st.sleeping.len() != before {
@@ -204,26 +213,74 @@ impl Sleeper {
             st.sleeping.contains(&id)
         };
         if asleep {
-            let lock = self.op_lock(&id).await;
-            let _g = lock.lock().await;
-            if self.state.lock().await.sleeping.contains(&id) {
-                let name = self.name_of(&id).await;
-                let t0 = Instant::now();
-                match self.docker(&format!("docker unpause {id}")).await {
-                    Ok(_) => tracing::info!(
-                        container = %name,
-                        ms = t0.elapsed().as_millis(),
-                        "conteneur réveillé à la demande"
-                    ),
-                    Err(e) => tracing::warn!(container = %name, "réveil impossible : {e}"),
-                }
-                self.state.lock().await.sleeping.remove(&id);
-                self.changed.notify_one();
-            }
+            self.wake(&id).await;
         }
         ConnGuard {
             sleeper: self.clone(),
             id,
+        }
+    }
+
+    /// Réveille le conteneur s'il est toujours endormi.
+    async fn wake(&self, id: &str) {
+        let lock = self.op_lock(id).await;
+        let _g = lock.lock().await;
+        if self.state.lock().await.sleeping.contains(id) {
+            let name = self.name_of(id).await;
+            let t0 = Instant::now();
+            match self.docker(&format!("docker unpause {id}")).await {
+                Ok(_) => tracing::info!(
+                    container = %name,
+                    ms = t0.elapsed().as_millis(),
+                    "conteneur réveillé à la demande"
+                ),
+                Err(e) => tracing::warn!(container = %name, "réveil impossible : {e}"),
+            }
+            self.state.lock().await.sleeping.remove(id);
+            self.changed.notify_one();
+        }
+    }
+
+    /// Connexion entre deux conteneurs vue par la radiographie (côté appelant). `opened` : elle
+    /// vient de s'établir ; sinon elle vient de se fermer. Une connexion ouverte tient la cible
+    /// éveillée, et une connexion vers une cible endormie la réveille, sans attendre : la poignée
+    /// de main TCP aboutit dans le noyau même quand le processus est gelé, l'appelant attend donc
+    /// seulement la réponse.
+    ///
+    /// Les deux extrémités sont données par leur adresse dans le réseau Docker : la radiographie
+    /// nomme les conteneurs par leur identifiant court, la veille par l'identifiant complet.
+    pub async fn on_internal_connection(
+        self: &Arc<Self>,
+        src_ip: &str,
+        dst_ip: &str,
+        opened: bool,
+    ) {
+        let (dst, asleep) = {
+            let mut st = self.state.lock().await;
+            let (Some(src), Some(dst)) =
+                (st.by_ip.get(src_ip).cloned(), st.by_ip.get(dst_ip).cloned())
+            else {
+                return;
+            };
+            if src == dst {
+                return;
+            }
+            let n = st.internal.entry(dst.clone()).or_insert(0);
+            if opened {
+                *n += 1;
+            } else {
+                *n = n.saturating_sub(1);
+            }
+            if let Some(a) = st.activity.get_mut(&dst) {
+                a.last = Instant::now();
+            }
+            let asleep = opened && st.sleeping.contains(&dst);
+            (dst, asleep)
+        };
+        if asleep {
+            // En tâche de fond : le réveil ne doit pas retarder la lecture du flux d'événements.
+            let sleeper = self.clone();
+            tokio::spawn(async move { sleeper.wake(&dst).await });
         }
     }
 
@@ -283,6 +340,7 @@ impl Sleeper {
                     .iter()
                     .filter(|(id, a)| {
                         a.conns == 0
+                            && st.internal.get(*id).copied().unwrap_or(0) == 0
                             && a.last.elapsed() >= settings.idle
                             && !st.sleeping.contains(*id)
                     })
@@ -304,6 +362,9 @@ impl Sleeper {
                 // Une connexion a pu arriver entre-temps.
                 {
                     let st = self.state.lock().await;
+                    if st.internal.get(&id).copied().unwrap_or(0) > 0 {
+                        continue;
+                    }
                     match st.activity.get(&id) {
                         Some(a) if a.conns == 0 && a.last.elapsed() >= settings.idle => {}
                         _ => continue,
@@ -324,6 +385,7 @@ impl Sleeper {
                         let late = {
                             let st = self.state.lock().await;
                             st.activity.get(&id).is_some_and(|a| a.conns > 0)
+                                || st.internal.get(&id).copied().unwrap_or(0) > 0
                         };
                         if late {
                             if let Err(e) = self.docker(&format!("docker unpause {id}")).await {
@@ -409,6 +471,42 @@ mod tests {
         // Un conteneur lancé par `docker run` n'a ni projet ni service.
         assert!(is_protected(&never(&["web"]), "web", None, None));
         assert!(!is_protected(&never(&["infra"]), "web", None, None));
+    }
+
+    #[tokio::test]
+    async fn une_connexion_entre_conteneurs_tient_la_cible_eveillee() {
+        let s = Sleeper::new(SleepSettings::default());
+        s.update_endpoints(&[ep("a1", "web", "10.90.0.2"), ep("b2", "db", "10.90.0.3")])
+            .await;
+        s.on_internal_connection("10.90.0.2", "10.90.0.3", true)
+            .await;
+        s.on_internal_connection("10.90.0.2", "10.90.0.3", true)
+            .await;
+        assert_eq!(s.state.lock().await.internal["b2"], 2);
+        s.on_internal_connection("10.90.0.2", "10.90.0.3", false)
+            .await;
+        assert_eq!(s.state.lock().await.internal["b2"], 1);
+        // Une fermeture en trop (ouverture non vue) ne passe pas sous zéro.
+        s.on_internal_connection("10.90.0.2", "10.90.0.3", false)
+            .await;
+        s.on_internal_connection("10.90.0.2", "10.90.0.3", false)
+            .await;
+        assert_eq!(s.state.lock().await.internal["b2"], 0);
+        // Un conteneur qui se parle à lui-même, une cible ou un appelant inconnus : rien.
+        s.on_internal_connection("172.30.0.1", "10.90.0.3", true)
+            .await;
+        assert_eq!(s.state.lock().await.internal["b2"], 0);
+        s.on_internal_connection("10.90.0.2", "10.90.0.2", true)
+            .await;
+        s.on_internal_connection("10.90.0.2", "10.90.9.9", true)
+            .await;
+        assert!(!s.state.lock().await.internal.contains_key("a1"));
+        assert!(!s.state.lock().await.internal.contains_key("zz"));
+        // Un conteneur disparu est oublié.
+        s.on_internal_connection("10.90.0.2", "10.90.0.3", true)
+            .await;
+        s.update_endpoints(&[ep("a1", "web", "10.90.0.2")]).await;
+        assert!(!s.state.lock().await.internal.contains_key("b2"));
     }
 
     #[tokio::test]

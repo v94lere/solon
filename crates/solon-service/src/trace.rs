@@ -117,7 +117,11 @@ fn unavailable(detail: &str) -> TraceEvent {
 
 /// Suit le flux de l'agent tant que la machine tourne. La tâche se termine quand la connexion
 /// tombe : l'arrêt du moteur annule de toute façon les tâches de la machine.
-pub fn spawn_collector(hub: Arc<TraceHub>, guid: GUID) -> JoinHandle<()> {
+pub fn spawn_collector(
+    hub: Arc<TraceHub>,
+    guid: GUID,
+    sleeper: Arc<crate::sleep::Sleeper>,
+) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut stream = match AgentTrace::connect(&guid, Duration::from_secs(10)).await {
             Ok(s) => s,
@@ -129,7 +133,23 @@ pub fn spawn_collector(hub: Arc<TraceHub>, guid: GUID) -> JoinHandle<()> {
         };
         loop {
             match stream.next().await {
-                Ok(Some(event)) => hub.push(event),
+                Ok(Some(event)) => {
+                    // Les appels entre conteneurs réveillent et tiennent éveillée leur cible.
+                    if let TraceEvent::Connection(c) = &event {
+                        use solon_core::protocol::ConnectionOutcome as O;
+                        if c.src.container_id.is_some() && c.dst.container_id.is_some() {
+                            let (src, dst) = (&c.src.ip, &c.dst.ip);
+                            match c.outcome {
+                                O::Established => {
+                                    sleeper.on_internal_connection(src, dst, true).await
+                                }
+                                O::Closed => sleeper.on_internal_connection(src, dst, false).await,
+                                O::Failed => {}
+                            }
+                        }
+                    }
+                    hub.push(event)
+                }
                 Ok(None) => {
                     hub.set_unavailable("flux fermé par l'agent");
                     return;
